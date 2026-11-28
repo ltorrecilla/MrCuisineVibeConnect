@@ -8,6 +8,7 @@ import app.toque.core.machine.FaultCode
 import app.toque.core.machine.JobKind
 import app.toque.core.machine.JobSpec
 import app.toque.core.machine.JobState
+import app.toque.core.machine.Limits
 import app.toque.core.machine.LinkState
 import app.toque.core.machine.MachineController
 import app.toque.core.machine.MachineEvent
@@ -109,6 +110,87 @@ class ControllerTest {
         assertTrue(v.has("lid"))
     }
 
+    @Test fun requiredBowlRefusesToStartWithoutIt() {
+        val b = Bench(ControllerConfig(requireBowl = true)).ready()
+        assertTrue(b.snap.bowlDetected)
+        b.board.bowlPresent = false
+        b.step(200)
+        assertFalse(b.snap.bowlDetected)
+        val v = b.c.startJob(Programs.manual(3, 0, Direction.CLOCKWISE, 5_000))
+        assertFalse(v.ok)
+        assertTrue(v.has("bowl"))
+    }
+
+    /** Base qui signale le bol à l'envers : bit NTC à 1 quand le bol est retiré. */
+    @Test fun invertedBowlSensorIsReadTheOtherWayRound() {
+        val b = Bench(ControllerConfig(requireBowl = true, invertBowl = true)).ready()
+        // Bit à 1 : sur cette base, le bol est retiré.
+        assertFalse(b.snap.bowlDetected)
+        val refused = b.c.startJob(Programs.manual(3, 0, Direction.CLOCKWISE, 5_000))
+        assertFalse(refused.ok)
+        assertTrue(refused.has("bowl"))
+        // Bit à 0 : le bol est en place.
+        b.board.bowlPresent = false
+        b.step(200)
+        assertTrue(b.snap.bowlDetected)
+        val v = b.c.startJob(Programs.manual(3, 0, Direction.CLOCKWISE, 5_000))
+        assertTrue(v.message, v.ok)
+    }
+
+    @Test fun removedBowlIsToldApartFromAnOpenLid() {
+        // Le sens du capteur est constaté couvercle fermé (le bol y est forcément) : cela marche
+        // aussi sur les robots où le bit se lit à l'envers. board.bowlPresent est ici la valeur brute du bit.
+        for (seated in listOf(true, false)) {
+            val b = Bench()
+            b.board.bowlPresent = seated
+            b.ready()
+            b.step(1_000)
+            assertFalse(b.snap.bowlRemoved)
+            assertTrue(b.snap.bowlSenseKnown)
+            assertEquals(!seated, b.snap.bowlSenseInverted)
+            // Le bit « bol » bascule quelques trames avant celui du couvercle : ces trames-là ne changent
+            // pas le sens retenu.
+            b.board.bowlPresent = !seated
+            b.step(300)
+            b.board.lidOpen = true
+            b.step(300)
+            assertTrue(b.snap.bowlRemoved)
+            assertEquals(!seated, b.snap.bowlSenseInverted)
+            b.board.bowlPresent = seated
+            b.step(300)
+            assertTrue(b.snap.lidOpen)
+            assertFalse(b.snap.bowlRemoved)
+            assertEquals("Fermez et verrouillez le couvercle", b.c.startJob(Programs.manual(2, 0, Direction.CLOCKWISE, 10_000)).message)
+            b.board.bowlPresent = !seated
+            b.step(300)
+            assertTrue(b.snap.bowlRemoved)
+            assertEquals("Remettez le bol et fermez le couvercle", b.c.startJob(Programs.manual(2, 0, Direction.CLOCKWISE, 10_000)).message)
+            b.board.bowlPresent = seated
+            b.board.lidOpen = false
+            b.step(300)
+            assertFalse(b.snap.bowlRemoved)
+            assertTrue(b.c.startJob(Programs.manual(2, 0, Direction.CLOCKWISE, 10_000)).ok)
+        }
+        // Couvercle jamais vu fermé : le sens est inconnu, on ne dit que « couvercle ouvert ».
+        val b = Bench()
+        b.board.lidOpen = true
+        b.step(600)
+        assertFalse(b.snap.bowlSenseKnown)
+        assertFalse(b.snap.bowlRemoved)
+        // Fermé depuis moins d'une seconde : pas encore retenu.
+        b.board.lidOpen = false
+        b.step(600)
+        assertFalse(b.snap.bowlSenseKnown)
+        b.step(600)
+        assertTrue(b.snap.bowlSenseKnown)
+        // Sens retenu d'une fois précédente (ici à l'envers) : le bol retiré est reconnu dès le démarrage.
+        val known = Bench(ControllerConfig(bowlBitSeated = false))
+        known.board.lidOpen = true
+        known.step(600)
+        assertTrue(known.snap.bowlSenseKnown)
+        assertTrue(known.snap.bowlRemoved)
+    }
+
     @Test fun lidOpeningPausesAndNothingRestartsAlone() {
         val b = Bench().ready()
         b.c.startJob(Programs.manual(3, 13, Direction.CLOCKWISE, 60_000))
@@ -179,6 +261,44 @@ class ControllerTest {
         assertTrue("redémarrage trop tôt : $firstStart trames", firstStart >= 5)
     }
 
+    @Test fun boardWithoutRpmWaitsBeforeRestarting() {
+        // SKMC 1100 A1 / carte spm188a : régime toujours à 0, et (pire cas) bit moteur effacé dès le STOP.
+        val b = Bench()
+        b.board.reportsRpm = false
+        b.board.motorBitDropsOnStop = true
+        b.ready()
+        b.c.startJob(Programs.manual(8, 0, Direction.CLOCKWISE, 60_000))
+        b.step(3_000)
+        b.c.stop()
+        b.c.clearFinished()
+        val mark = b.tx.size
+        assertTrue(b.c.startJob(Programs.manual(8, 0, Direction.CLOCKWISE, 10_000)).ok)
+        b.step(5_000)
+        val after = b.tx.subList(mark, b.tx.size)
+        val firstStart = after.indexOfFirst { it[1] == Operation.STANDARD.wire }
+        assertTrue(firstStart > 0)
+        assertTrue(after.take(firstStart).all { it[1] == Operation.STOP.wire })
+        val waitedMs = (firstStart + 1) * 100L
+        assertTrue("redémarrage après $waitedMs ms", waitedMs >= 2_000)
+    }
+
+    @Test fun turboRightAfterStoppingWaitsOnABoardWithoutRpm() {
+        val b = Bench()
+        b.board.reportsRpm = false
+        b.board.motorBitDropsOnStop = true
+        b.ready()
+        b.c.startJob(Programs.manual(3, 0, Direction.CLOCKWISE, 60_000))
+        b.step(2_000)
+        b.c.stop()
+        b.step(300)
+        b.c.clearFinished()
+        val early = b.c.turboPress()
+        assertFalse(early.ok)
+        assertTrue(early.has("moving"))
+        b.step(2_000)
+        assertTrue(b.c.turboPress().ok)
+    }
+
     @Test fun kneadChangesDirectionOnlyAfterConfirmedStop() {
         val b = Bench().ready()
         assertTrue(b.c.startJob(Programs.knead(45_000)).ok)
@@ -203,6 +323,26 @@ class ControllerTest {
         assertTrue(toast.any { it[2] == 1 })
         assertTrue(toast.any { it[2] == 0 })
         assertTrue(toast.all { it[3] == 19 && it[4] == Direction.COUNTER_CLOCKWISE.wire })
+    }
+
+    @Test fun steppedReadingJustBelowSixtyAlreadyAsksForConfirmation() {
+        // #100 : une base qui mesure en paliers affiche 55 °C jusqu'à 59 °C ; mixer vite demande confirmation.
+        val b = Bench().ready()
+        b.c.startJob(Programs.manual(1, 5, Direction.CLOCKWISE, 300_000))
+        while (b.snap.actualTempC < 56) b.step(1_000)
+        b.c.stop()
+        b.step(3_000)
+        b.c.clearFinished()
+        assertTrue(b.snap.actualTempC in Limits.HOT_BLEND_C until Limits.HOT_C)
+        val v = b.c.startJob(Programs.manual(7, 0, Direction.CLOCKWISE, 30_000))
+        assertFalse(v.ok)
+        assertTrue(v.has(SafetyPolicy.HOT_BLEND))
+        assertTrue(b.c.startJob(Programs.manual(7, 0, Direction.CLOCKWISE, 30_000, hotBlendConfirmed = true)).ok)
+        // Le palier d'en dessous (50 °C) : pas de question ; vitesse 3 : jamais.
+        val fast = Programs.manual(7, 0, Direction.CLOCKWISE, 30_000)
+        assertTrue(SafetyPolicy.checkJob(fast, 55).any { it.code == SafetyPolicy.HOT_BLEND })
+        assertFalse(SafetyPolicy.checkJob(fast, 54).any { it.code == SafetyPolicy.HOT_BLEND })
+        assertFalse(SafetyPolicy.checkJob(Programs.manual(3, 0, Direction.CLOCKWISE, 30_000), 59).any { it.code == SafetyPolicy.HOT_BLEND })
     }
 
     @Test fun hotContentNeedsConfirmationAndRampsSlowly() {
@@ -279,8 +419,16 @@ class ControllerTest {
 
     @Test fun turboRules() {
         val b = Bench().ready()
+        assertEquals(0L, b.c.snapshot().turboRemainingMs)
         assertTrue(b.c.turboPress().ok)
-        b.step(5_000)
+        // Ce qu'il reste de l'appui se lit dans l'état : de 3 s à 0, pour le décompte affiché.
+        assertEquals(Limits.MAX_MS_TURBO_PRESS, b.c.snapshot().turboRemainingMs)
+        b.step(1_000)
+        assertTrue(b.c.snapshot().turboActive)
+        assertEquals(2_000L, b.c.snapshot().turboRemainingMs)
+        b.step(4_000)
+        assertFalse(b.c.snapshot().turboActive)
+        assertEquals(0L, b.c.snapshot().turboRemainingMs)
         val turbo = b.tx.count { it[1] == Operation.TURBO.wire }
         assertTrue("turbo limité à 3 s : $turbo", turbo in 28..31)
         assertTrue(b.events.any { it.type == EventType.TURBO_END })
@@ -342,6 +490,115 @@ class ControllerTest {
         assertEquals(0, b.snap.rpm)
     }
 
+    @Test fun yogurtHeatsGentlyWithoutStirringForHours() {
+        // Yaourt : chauffe sans mélange (opération vapeur, vitesse 0) à 37 °C, 6 à 12 h.
+        val h = 3600_000L
+        val y = Programs.yogurt(8 * h)
+        assertTrue(y.ferment)
+        assertTrue(SafetyPolicy.checkJob(y, null).toString(), SafetyPolicy.checkJob(y, null).isEmpty())
+        val s = y.phases.single().setting
+        assertEquals(Operation.STEAM, s.operation)
+        assertEquals(0, s.speed)
+        assertEquals(37, s.temperatureC)
+        assertTrue(SafetyPolicy.checkJob(Programs.yogurt(12 * h), null).isEmpty())
+        assertTrue(SafetyPolicy.checkJob(Programs.yogurt(12 * h + 15 * 60_000), null).any { it.code == "too_long" })
+        // Sans le drapeau, une chauffe sans mélange reste limitée à 99 min.
+        assertTrue(SafetyPolicy.checkJob(Programs.manual(0, 1, Direction.CLOCKWISE, 8 * h), null).any { it.code == "too_long" })
+        // Le drapeau ne rallonge que la chauffe douce lame à l'arrêt : 45 °C au plus, jamais de mélange.
+        fun ferment(speed: Int, level: Int) = Programs.manual(speed, level, Direction.CLOCKWISE, 8 * h).copy(ferment = true)
+        assertTrue(SafetyPolicy.checkJob(ferment(0, Mcc.levelForCelsius(45)), null).isEmpty())
+        assertTrue(SafetyPolicy.checkJob(ferment(0, Mcc.levelForCelsius(50)), null).any { it.code == "ferment" })
+        assertTrue(SafetyPolicy.checkJob(ferment(1, 1), null).any { it.code == "ferment" })
+        assertTrue(SafetyPolicy.checkJob(ferment(1, 0), null).any { it.code == "ferment" })
+        assertTrue(SafetyPolicy.checkJob(Programs.knead(45_000).copy(ferment = true), null).any { it.code == "ferment" })
+
+        // Sur la base simulée : la lame ne tourne jamais, et les réglages en cours restent gardés.
+        val b = Bench().ready()
+        assertTrue(b.c.startJob(Programs.yogurt(6 * h)).ok)
+        b.step(10_000)
+        assertEquals(JobState.RUNNING.name, b.snap.jobState)
+        // L'interface le sait (écran manuel : limite de 12 h pendant un yaourt, pas 99 min).
+        assertTrue(b.snap.jobFerment)
+        assertEquals(b.snap, app.toque.core.machine.Snapshot.fromMap(b.snap.toMap()))
+        assertFalse(b.c.adjust(speed = 1).ok)
+        assertFalse(b.c.adjust(temperatureLevel = Mcc.levelForCelsius(50)).ok)
+        assertFalse(b.c.adjust(totalMs = 12 * h + 15 * 60_000).ok)
+        assertTrue(b.c.adjust(totalMs = 6 * h + 15 * 60_000).ok)
+        b.step(6 * h)
+        assertEquals(JobState.RUNNING.name, b.snap.jobState)
+        assertFalse(b.snap.motorOn)
+        b.step(20 * 60_000)
+        assertEquals(JobState.FINISHED.name, b.snap.jobState)
+        assertEquals(Operation.STOP.wire, b.lastOp())
+        val active = b.tx.filter { it[1] != Operation.STOP.wire }
+        assertTrue(active.isNotEmpty())
+        assertTrue(active.all { it[1] == Operation.STEAM.wire && it[2] == 0 && it[3] == Mcc.levelForCelsius(37) })
+    }
+
+    @Test fun manualHeatsWithoutStirring() {
+        // Vitesse 0 : acceptée en chauffe seulement.
+        assertTrue(SafetyPolicy.checkJob(Programs.manual(0, 13, Direction.CLOCKWISE, 60_000), null).isEmpty())
+        assertTrue(SafetyPolicy.checkJob(Programs.manual(0, 0, Direction.CLOCKWISE, 60_000), null).any { it.code == "speed_min" })
+        val step = app.toque.core.recipes.StepMachine(seconds = 600, speed = 0, tempC = 90)
+        assertTrue(step.violations().toString(), step.valid)
+        assertEquals("10 min · 90 °C · sans mélange", step.summary)
+        assertFalse(app.toque.core.recipes.StepMachine(seconds = 600, speed = 0).valid)
+
+        // Sans mélange, la base ne chauffe pas en STANDARD : la trame part en opération vapeur.
+        // 120 °C au plus (le niveau du programme Vapeur), et toujours le sens normal.
+        assertEquals(120, Mcc.celsiusForLevel(Limits.MAX_TEMP_LEVEL_NO_STIR))
+        assertEquals(Programs.steam().phases[0].setting.temperatureLevel, Limits.MAX_TEMP_LEVEL_NO_STIR)
+        assertTrue(SafetyPolicy.checkJob(Programs.manual(0, 17, Direction.CLOCKWISE, 60_000), null).isEmpty())
+        assertTrue(SafetyPolicy.checkJob(Programs.manual(0, 18, Direction.CLOCKWISE, 60_000), null).any { it.code == "no_stir_temp" })
+        assertFalse(SafetyPolicy.checkJob(Programs.manual(1, 18, Direction.CLOCKWISE, 60_000), null).any { it.code == "no_stir_temp" })
+        assertEquals(Direction.CLOCKWISE, Programs.manual(0, 5, Direction.COUNTER_CLOCKWISE, 60_000).phases[0].setting.direction)
+        assertEquals(Direction.COUNTER_CLOCKWISE, Programs.manual(2, 5, Direction.COUNTER_CLOCKWISE, 60_000).phases[0].setting.direction)
+        assertTrue(SafetyPolicy.checkSetting(Setting(Operation.STEAM, 0, 5, Direction.COUNTER_CLOCKWISE), JobKind.MANUAL, Accessory.BLADE, null, false)
+            .any { it.code == "no_stir_dir" })
+        assertEquals(Operation.STEAM, Programs.manualOperation(0, 5))
+        assertEquals(Operation.STANDARD, Programs.manualOperation(1, 5))
+        assertEquals(Operation.STANDARD, Programs.manualOperation(0, 0))
+        val b = Bench().ready()
+        assertTrue(b.c.startJob(Programs.manual(0, 5, Direction.CLOCKWISE, 60_000)).ok)
+        b.step(10_000)
+        assertTrue(b.tx.none { it[1] == Operation.STANDARD.wire })
+        val heat = b.tx.filter { it[1] == Operation.STEAM.wire }
+        assertTrue(heat.isNotEmpty())
+        assertTrue(heat.all { it[2] == 0 && it[3] == 5 })
+        assertEquals(0, b.snap.rpm)
+        assertTrue(b.snap.heaterOn)
+        assertFalse(b.snap.motorOn)
+        // En cours de route : lancer le mélange puis l'arrêter, chaque fois par un arrêt confirmé ;
+        // couper la chauffe à vitesse 0 est refusé.
+        var mark = b.tx.size
+        assertTrue(b.c.adjust(speed = 2).ok)
+        b.step(3_000)
+        assertTrue(b.snap.rpm > 0)
+        assertEquals(Operation.STOP.wire, b.tx[mark][1])
+        assertEquals(Operation.STANDARD.wire, b.lastOp())
+        assertEquals(5, b.tx.last()[3])
+        mark = b.tx.size
+        assertTrue(b.c.adjust(speed = 0).ok)
+        b.step(3_000)
+        assertEquals(0, b.snap.rpm)
+        assertEquals(Operation.STOP.wire, b.tx[mark][1])
+        assertEquals(Operation.STEAM.wire, b.lastOp())
+        assertTrue(b.snap.heaterOn)
+        assertEquals(JobState.RUNNING.name, b.snap.jobState)
+        assertFalse(b.c.adjust(temperatureLevel = 0).ok)
+        assertFalse(b.c.adjust(temperatureLevel = 18).ok)
+        assertEquals(5, b.snap.jobTempLevel)
+        // Mélange en sens inverse, puis arrêt du mélange : la trame repasse en sens normal.
+        assertTrue(b.c.adjust(speed = 2, direction = Direction.COUNTER_CLOCKWISE).ok)
+        b.step(3_000)
+        assertEquals(Direction.COUNTER_CLOCKWISE.wire, b.tx.last()[4])
+        assertTrue(b.c.adjust(speed = 0).ok)
+        b.step(3_000)
+        assertEquals(Operation.STEAM.wire, b.lastOp())
+        assertEquals(Direction.CLOCKWISE.wire, b.tx.last()[4])
+        assertFalse(b.snap.jobReverse)
+    }
+
     @Test fun tareIsAOneFramePulse() {
         val b = Bench().ready()
         b.board.contentWeightG = 600
@@ -352,5 +609,21 @@ class ControllerTest {
         assertEquals(0xA9, frame[4].toInt() and 0xFF)
         assertEquals(0, b.c.tick()[4].toInt())
         assertEquals(Mcc.TX_SIZE, frame.size)
+    }
+
+    @Test fun scaleStabilityIsComputedFromJitter() {
+        val b = Bench().ready()
+        b.board.contentWeightG = 0
+        b.step(1_000)
+        assertTrue(b.snap.scaleStable)
+
+        b.board.contentWeightG = 500
+        b.step(100)
+        assertFalse(b.snap.scaleStable)
+
+        b.step(2_000)
+        assertTrue(b.snap.scaleStable)
+        // La balance simulée tend vers 500 g sans forcément l'atteindre (troncature) : à 2 g près.
+        assertTrue("poids ${b.snap.weightG}", kotlin.math.abs(b.snap.weightG - 500) <= 2)
     }
 }
